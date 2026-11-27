@@ -197,6 +197,15 @@ import {
   mergeAffectedProducts,
   AffectedSourcesStatus
 } from "./affectedProducts";
+import {
+  parseCvss31Vector,
+  parseCvss40Vector,
+  synthesizeCvss40From31,
+  rescoreCvss31ForExposure,
+  rescoreCvss40ForExposure,
+  Cvss31Metrics,
+  Cvss40Metrics
+} from "./src/utils/cvssEngine";
 
 const app = express();
 const PORT = 3000;
@@ -4650,309 +4659,901 @@ app.patch("/api/v1/vulnerabilities/:id/status", (req, res) => {
   res.json(vuln);
 });
 
-// Live CVSS Vector, Score & Affected Products Resolver for CVSS Vector Analyser
-// Purely deterministic API calls (NO AI): NVD (CPE list) -> CNA (CVE.org) -> CISA (ADP) -> OSV
-app.get("/api/v1/cvss/resolve", async (req, res) => {
-  const rawId = req.query.cve_id as string;
-  if (!rawId) return res.status(400).json({ detail: "Query parameter cve_id is required" });
+// Shared deterministic single-CVE resolver (Zero AI):
+// Queries NVD (CPE + CVSS) -> CVE.org CNA -> CISA / ADP -> OSV.dev in parallel
+async function resolveSingleCveDeterministic(rawId: string, options: { allowInventoryFallback?: boolean } = {}) {
+  const { allowInventoryFallback = true } = options;
   let cleanId = rawId.trim().toUpperCase();
   if (/^\d{4}-\d+$/.test(cleanId)) cleanId = `CVE-${cleanId}`;
 
-  try {
-    let cvss31Data: any = null;
-    let cvss40Data: any = null;
-    let title: string = "";
-    let description: string = "";
-    let publishedDate: string = "";
-    let vulnStatus: string = "Unknown";
-    let nvdAssessed = false;
-    let resolutionSource: "NVD" | "CVE.org" | "CVEProject (GitHub)" | "OSV.dev" | "Mock/Cache" = "NVD";
-    const attemptedSources: string[] = [];
+  let cvss31Data: any = null;
+  let cvss40Data: any = null;
+  let title: string = "";
+  let description: string = "";
+  let publishedDate: string = "";
+  let vulnStatus: string = "Unknown";
+  let nvdAssessed = false;
+  let resolutionSource: "NVD" | "CVE.org" | "CISA ADP" | "CVEProject (GitHub)" | "OSV.dev" | "Mock/Cache" = "NVD";
+  const attemptedSources: string[] = [];
 
-    const fetchWithTimeout = async (url: string, timeoutMs = 5500, extraHeaders: Record<string, string> = {}) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const response = await fetch(url, {
-          signal: controller.signal,
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*",
-            ...extraHeaders
-          }
-        });
-        clearTimeout(timer);
-        return response;
-      } catch (err) {
-        clearTimeout(timer);
-        throw err;
-      }
-    };
+  const sourceScores: {
+    nvd?: { v31?: number; v40?: number };
+    cna?: { v31?: number; v40?: number };
+    adp?: { v31?: number; v40?: number };
+    osv?: { v31?: number; v40?: number };
+  } = {};
 
-    const nvdHeaders: Record<string, string> = {};
-    if (process.env.NVD_API_KEY) {
-      nvdHeaders["apiKey"] = process.env.NVD_API_KEY;
+  const fetchWithTimeout = async (url: string, timeoutMs = 5500, extraHeaders: Record<string, string> = {}) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+          "Accept": "application/json, text/plain, */*",
+          ...extraHeaders
+        }
+      });
+      clearTimeout(timer);
+      return response;
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
     }
+  };
 
-    // Fetch all official APIs in parallel (deterministic API calls only — zero AI calls)
-    const [nvdSettled, cveOrgSettled, osvSettled] = await Promise.allSettled([
-      fetchWithTimeout(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(cleanId)}`, 6000, nvdHeaders),
-      fetchWithTimeout(`https://cveawg.mitre.org/api/cve/${encodeURIComponent(cleanId)}`, 5500),
-      fetchWithTimeout(`https://api.osv.dev/v1/vulns/${encodeURIComponent(cleanId)}`, 4500)
-    ]);
+  const nvdHeaders: Record<string, string> = {};
+  if (process.env.NVD_API_KEY) {
+    nvdHeaders["apiKey"] = process.env.NVD_API_KEY;
+  }
 
-    let nvdItem: any = null;
-    let cveOrgJson: any = null;
-    let osvJson: any = null;
+  // Fetch all official APIs in parallel (deterministic API calls only — zero AI calls)
+  const [nvdSettled, cveOrgSettled, osvSettled] = await Promise.allSettled([
+    fetchWithTimeout(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(cleanId)}`, 6000, nvdHeaders),
+    fetchWithTimeout(`https://cveawg.mitre.org/api/cve/${encodeURIComponent(cleanId)}`, 5500),
+    fetchWithTimeout(`https://api.osv.dev/v1/vulns/${encodeURIComponent(cleanId)}`, 4500)
+  ]);
 
-    const affectedSourcesStatus: AffectedSourcesStatus = {
-      nvd: { checked: true, reachable: false, count: 0 },
-      cna: { checked: true, reachable: false, count: 0 },
-      cisa: { checked: true, reachable: false, count: 0 },
-      osv: { checked: true, reachable: false, count: 0 }
-    };
+  let nvdItem: any = null;
+  let cveOrgJson: any = null;
+  let osvJson: any = null;
 
-    // 1. Parse NVD API 2.0 response
-    if (nvdSettled.status === "fulfilled") {
-      const nvdRes = nvdSettled.value;
-      attemptedSources.push(`services.nvd.nist.gov (HTTP ${nvdRes.status})`);
-      if (nvdRes.ok) {
-        affectedSourcesStatus.nvd.reachable = true;
-        const nvdJson: any = await nvdRes.json();
-        nvdItem = nvdJson?.vulnerabilities?.[0]?.cve || null;
-        if (nvdItem) {
-          vulnStatus = nvdItem.vulnStatus || "Awaiting Analysis";
-          nvdAssessed = vulnStatus === "Analyzed" || vulnStatus === "Modified";
-          publishedDate = nvdItem.published || "";
-          const descObj = nvdItem.descriptions?.find((d: any) => d.lang === "en") || nvdItem.descriptions?.[0];
-          if (descObj?.value) description = descObj.value;
+  const affectedSourcesStatus: AffectedSourcesStatus = {
+    nvd: { checked: true, reachable: false, count: 0 },
+    cna: { checked: true, reachable: false, count: 0 },
+    cisa: { checked: true, reachable: false, count: 0 },
+    osv: { checked: true, reachable: false, count: 0 }
+  };
 
-          const metrics = nvdItem.metrics || {};
-          const v31List = metrics.cvssMetricV31 || [];
-          const primaryV31 = v31List.find((m: any) => m.type === "Primary");
-          const secondaryV31 = v31List.find((m: any) => m.type === "Secondary") || v31List[0];
-          const chosenV31 = primaryV31 || secondaryV31;
-          if (chosenV31?.cvssData?.vectorString) {
-            cvss31Data = {
-              version: "3.1",
-              vectorString: chosenV31.cvssData.vectorString,
-              baseScore: chosenV31.cvssData.baseScore,
-              baseSeverity: chosenV31.cvssData.baseSeverity || "HIGH",
-              sourceType: primaryV31 ? "NVD Primary" : "CNA Secondary",
-              sourceName: chosenV31.source || (primaryV31 ? "NIST NVD" : "Primary CNA")
-            };
-            resolutionSource = "NVD";
-          }
+  // 1. Parse NVD API 2.0 response
+  if (nvdSettled.status === "fulfilled") {
+    const nvdRes = nvdSettled.value;
+    attemptedSources.push(`services.nvd.nist.gov (HTTP ${nvdRes.status})`);
+    if (nvdRes.ok) {
+      affectedSourcesStatus.nvd.reachable = true;
+      const nvdJson: any = await nvdRes.json();
+      nvdItem = nvdJson?.vulnerabilities?.[0]?.cve || null;
+      if (nvdItem) {
+        vulnStatus = nvdItem.vulnStatus || "Awaiting Analysis";
+        nvdAssessed = vulnStatus === "Analyzed" || vulnStatus === "Modified";
+        publishedDate = nvdItem.published || "";
+        const descObj = nvdItem.descriptions?.find((d: any) => d.lang === "en") || nvdItem.descriptions?.[0];
+        if (descObj?.value) description = descObj.value;
 
-          const v40List = metrics.cvssMetricV40 || [];
-          const primaryV40 = v40List.find((m: any) => m.type === "Primary");
-          const secondaryV40 = v40List.find((m: any) => m.type === "Secondary") || v40List[0];
-          const chosenV40 = primaryV40 || secondaryV40;
-          if (chosenV40?.cvssData?.vectorString) {
-            cvss40Data = {
-              version: "4.0",
-              vectorString: chosenV40.cvssData.vectorString,
-              baseScore: chosenV40.cvssData.baseScore,
-              baseSeverity: chosenV40.cvssData.baseSeverity || "HIGH",
-              sourceType: primaryV40 ? "NVD Primary" : "CNA Secondary",
-              sourceName: chosenV40.source || (primaryV40 ? "NIST NVD" : "Primary CNA")
-            };
-          }
+        const metrics = nvdItem.metrics || {};
+        const v31List = metrics.cvssMetricV31 || metrics.cvssMetricV30 || [];
+        const primaryV31 = v31List.find((m: any) => m.type === "Primary");
+        const secondaryV31 = v31List.find((m: any) => m.type === "Secondary") || v31List[0];
+        const chosenV31 = primaryV31 || secondaryV31;
+        if (chosenV31?.cvssData?.vectorString) {
+          sourceScores.nvd = { ...(sourceScores.nvd || {}), v31: chosenV31.cvssData.baseScore };
+          cvss31Data = {
+            version: "3.1",
+            vectorString: chosenV31.cvssData.vectorString,
+            baseScore: chosenV31.cvssData.baseScore,
+            baseSeverity: chosenV31.cvssData.baseSeverity || "HIGH",
+            sourceType: primaryV31 ? "NVD Primary" : "CNA Secondary",
+            sourceName: chosenV31.source || (primaryV31 ? "NIST NVD" : "Primary CNA")
+          };
+          resolutionSource = "NVD";
+        }
+
+        const v40List = metrics.cvssMetricV40 || [];
+        const primaryV40 = v40List.find((m: any) => m.type === "Primary");
+        const secondaryV40 = v40List.find((m: any) => m.type === "Secondary") || v40List[0];
+        const chosenV40 = primaryV40 || secondaryV40;
+        if (chosenV40?.cvssData?.vectorString) {
+          sourceScores.nvd = { ...(sourceScores.nvd || {}), v40: chosenV40.cvssData.baseScore };
+          cvss40Data = {
+            version: "4.0",
+            vectorString: chosenV40.cvssData.vectorString,
+            baseScore: chosenV40.cvssData.baseScore,
+            baseSeverity: chosenV40.cvssData.baseSeverity || "HIGH",
+            sourceType: primaryV40 ? "NVD Primary" : "CNA Secondary",
+            sourceName: chosenV40.source || (primaryV40 ? "NIST NVD" : "Primary CNA")
+          };
         }
       }
-    } else {
-      const e = nvdSettled.reason;
-      attemptedSources.push(`services.nvd.nist.gov (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
     }
+  } else {
+    const e = nvdSettled.reason;
+    attemptedSources.push(`services.nvd.nist.gov (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
+  }
 
-    // 2. Parse CVE.org / MITRE Services API (with CVEProject GitHub cvelistV5 fallback if CVE.org failed)
-    if (cveOrgSettled.status === "fulfilled") {
-      const cveOrgRes = cveOrgSettled.value;
-      attemptedSources.push(`cveawg.mitre.org (HTTP ${cveOrgRes.status})`);
-      if (cveOrgRes.ok) {
-        cveOrgJson = await cveOrgRes.json();
-      }
-    } else {
-      const e = cveOrgSettled.reason;
-      attemptedSources.push(`cveawg.mitre.org (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
+  // 2. Parse CVE.org / MITRE Services API (with CVEProject GitHub cvelistV5 fallback if CVE.org failed)
+  if (cveOrgSettled.status === "fulfilled") {
+    const cveOrgRes = cveOrgSettled.value;
+    attemptedSources.push(`cveawg.mitre.org (HTTP ${cveOrgRes.status})`);
+    if (cveOrgRes.ok) {
+      cveOrgJson = await cveOrgRes.json();
     }
+  } else {
+    const e = cveOrgSettled.reason;
+    attemptedSources.push(`cveawg.mitre.org (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
+  }
 
-    if (!cveOrgJson) {
-      try {
-        const parts = cleanId.split("-");
-        if (parts.length === 3) {
-          const year = parts[1];
-          const num = parts[2];
-          const bucket = num.length > 3 ? num.slice(0, -3) + "xxx" : "xxx";
-          const ghUrl = `https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/${year}/${bucket}/${cleanId}.json`;
-          const ghRes = await fetchWithTimeout(ghUrl, 4500);
-          attemptedSources.push(`raw.githubusercontent.com/CVEProject (HTTP ${ghRes.status})`);
-          if (ghRes.ok) {
-            cveOrgJson = await ghRes.json();
-          }
+  if (!cveOrgJson) {
+    try {
+      const parts = cleanId.split("-");
+      if (parts.length === 3) {
+        const year = parts[1];
+        const num = parts[2];
+        const bucket = num.length > 3 ? num.slice(0, -3) + "xxx" : "xxx";
+        const ghUrl = `https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/${year}/${bucket}/${cleanId}.json`;
+        const ghRes = await fetchWithTimeout(ghUrl, 4500);
+        attemptedSources.push(`raw.githubusercontent.com/CVEProject (HTTP ${ghRes.status})`);
+        if (ghRes.ok) {
+          cveOrgJson = await ghRes.json();
         }
-      } catch (e: any) {
-        attemptedSources.push(`raw.githubusercontent.com (${e.name === "AbortError" ? "timeout" : e.message})`);
+      }
+    } catch (e: any) {
+      attemptedSources.push(`raw.githubusercontent.com (${e.name === "AbortError" ? "timeout" : e.message})`);
+    }
+  }
+
+  if (cveOrgJson?.containers?.cna) {
+    affectedSourcesStatus.cna.reachable = true;
+    const cna = cveOrgJson.containers.cna;
+    const adps = Array.isArray(cveOrgJson?.containers?.adp) ? cveOrgJson.containers.adp : [];
+    const hasCisaAdp = adps.some((a: any) =>
+      String(a?.providerMetadata?.shortName || "").toUpperCase().includes("CISA") ||
+      String(a?.title || "").toUpperCase().includes("CISA")
+    );
+    if (hasCisaAdp || adps.length > 0) {
+      affectedSourcesStatus.cisa.reachable = true;
+    }
+
+    if (!title && cna.title) title = cna.title;
+    if (!description && cna.descriptions?.[0]?.value) description = cna.descriptions[0].value;
+    if (!publishedDate && cveOrgJson?.cveMetadata?.datePublished) {
+      publishedDate = cveOrgJson.cveMetadata.datePublished;
+    }
+
+    const cnaAssigner = cveOrgJson.cveMetadata?.assignerShortName || "Primary CNA";
+
+    // Record CNA metrics separately from ADP metrics
+    for (const m of (cna.metrics || [])) {
+      const v3 = m.cvssV3_1 || m.cvssV3_0;
+      if (v3?.vectorString) {
+        sourceScores.cna = { ...(sourceScores.cna || {}), v31: v3.baseScore };
+        if (!cvss31Data) {
+          cvss31Data = {
+            version: "3.1",
+            vectorString: v3.vectorString,
+            baseScore: v3.baseScore,
+            baseSeverity: v3.baseSeverity || "HIGH",
+            sourceType: "CVE.org (Primary CNA)",
+            sourceName: `${cnaAssigner.toUpperCase()} via CVE.org`
+          };
+          if (!nvdItem) resolutionSource = "CVE.org";
+        }
+      }
+      if (m.cvssV4_0?.vectorString) {
+        sourceScores.cna = { ...(sourceScores.cna || {}), v40: m.cvssV4_0.baseScore };
+        if (!cvss40Data) {
+          cvss40Data = {
+            version: "4.0",
+            vectorString: m.cvssV4_0.vectorString,
+            baseScore: m.cvssV4_0.baseScore,
+            baseSeverity: m.cvssV4_0.baseSeverity || "HIGH",
+            sourceType: "CVE.org (Primary CNA)",
+            sourceName: `${cnaAssigner.toUpperCase()} via CVE.org`
+          };
+        }
       }
     }
 
-    if (cveOrgJson?.containers?.cna) {
-      affectedSourcesStatus.cna.reachable = true;
-      const cna = cveOrgJson.containers.cna;
-      const adps = Array.isArray(cveOrgJson?.containers?.adp) ? cveOrgJson.containers.adp : [];
-      const hasCisaAdp = adps.some((a: any) =>
-        String(a?.providerMetadata?.shortName || "").toUpperCase().includes("CISA") ||
-        String(a?.title || "").toUpperCase().includes("CISA")
-      );
-      if (hasCisaAdp || adps.length > 0) {
-        affectedSourcesStatus.cisa.reachable = true;
-      }
-
-      if (!title && cna.title) title = cna.title;
-      if (!description && cna.descriptions?.[0]?.value) description = cna.descriptions[0].value;
-      if (!publishedDate && cveOrgJson?.cveMetadata?.datePublished) {
-        publishedDate = cveOrgJson.cveMetadata.datePublished;
-      }
-
-      if (!cvss31Data || !cvss40Data) {
-        const cnaAssigner = cveOrgJson.cveMetadata?.assignerShortName || "Primary CNA";
-        const allMetrics = [
-          ...(cna.metrics || []),
-          ...adps.flatMap((adp: any) => adp.metrics || [])
-        ];
-        for (const m of allMetrics) {
-          if (m.cvssV3_1 && !cvss31Data) {
+    // Record ADP (including CISA-ADP) metrics
+    for (const adp of adps) {
+      const adpName = adp?.providerMetadata?.shortName || adp?.title || "CISA ADP";
+      for (const m of (adp.metrics || [])) {
+        const v3 = m.cvssV3_1 || m.cvssV3_0;
+        if (v3?.vectorString) {
+          sourceScores.adp = { ...(sourceScores.adp || {}), v31: v3.baseScore };
+          if (!cvss31Data) {
             cvss31Data = {
               version: "3.1",
-              vectorString: m.cvssV3_1.vectorString,
-              baseScore: m.cvssV3_1.baseScore,
-              baseSeverity: m.cvssV3_1.baseSeverity || "HIGH",
-              sourceType: "CVE.org (Primary CNA)",
-              sourceName: `${cnaAssigner.toUpperCase()} via CVE.org`
+              vectorString: v3.vectorString,
+              baseScore: v3.baseScore,
+              baseSeverity: v3.baseSeverity || "HIGH",
+              sourceType: "CISA ADP",
+              sourceName: `${String(adpName).toUpperCase()} via CVE.org ADP`
             };
-            if (!nvdItem) resolutionSource = "CVE.org";
+            resolutionSource = "CISA ADP";
           }
-          if (m.cvssV4_0 && !cvss40Data) {
+        }
+        if (m.cvssV4_0?.vectorString) {
+          sourceScores.adp = { ...(sourceScores.adp || {}), v40: m.cvssV4_0.baseScore };
+          if (!cvss40Data) {
             cvss40Data = {
               version: "4.0",
               vectorString: m.cvssV4_0.vectorString,
               baseScore: m.cvssV4_0.baseScore,
               baseSeverity: m.cvssV4_0.baseSeverity || "HIGH",
-              sourceType: "CVE.org (Primary CNA)",
-              sourceName: `${cnaAssigner.toUpperCase()} via CVE.org`
+              sourceType: "CISA ADP",
+              sourceName: `${String(adpName).toUpperCase()} via CVE.org ADP`
             };
           }
         }
       }
     }
+  }
 
-    // 3. Parse OSV.dev response
-    if (osvSettled.status === "fulfilled") {
-      const osvRes = osvSettled.value;
-      attemptedSources.push(`api.osv.dev (HTTP ${osvRes.status})`);
-      if (osvRes.ok || osvRes.status === 404) {
-        affectedSourcesStatus.osv.reachable = true;
-      }
-      if (osvRes.ok) {
-        osvJson = await osvRes.json();
-        if (osvJson && osvJson.id) {
-          if (!description && (osvJson.summary || osvJson.details)) {
-            description = osvJson.summary || osvJson.details;
+  // 3. Parse OSV.dev response
+  if (osvSettled.status === "fulfilled") {
+    const osvRes = osvSettled.value;
+    attemptedSources.push(`api.osv.dev (HTTP ${osvRes.status})`);
+    if (osvRes.ok || osvRes.status === 404) {
+      affectedSourcesStatus.osv.reachable = true;
+    }
+    if (osvRes.ok) {
+      osvJson = await osvRes.json();
+      if (osvJson && osvJson.id) {
+        if (!description && (osvJson.summary || osvJson.details)) {
+          description = osvJson.summary || osvJson.details;
+        }
+        const sevList = osvJson.severity || [];
+        for (const s of sevList) {
+          if (s.type === "CVSS_V3" && s.score && s.score.startsWith("CVSS:3")) {
+            const parsedOsv31 = parseCvss31Vector(s.score);
+            sourceScores.osv = { ...(sourceScores.osv || {}), v31: parsedOsv31.baseScore };
+            if (!cvss31Data) {
+              cvss31Data = {
+                version: "3.1",
+                vectorString: s.score,
+                baseScore: parsedOsv31.baseScore,
+                baseSeverity: parsedOsv31.baseSeverity,
+                sourceType: "OSV.dev",
+                sourceName: "OSV.dev Advisory Feed"
+              };
+              resolutionSource = "OSV.dev";
+            }
           }
-          if (!cvss31Data) {
-            const sevList = osvJson.severity || [];
-            for (const s of sevList) {
-              if (s.type === "CVSS_V3" && s.score && s.score.startsWith("CVSS:3")) {
-                cvss31Data = {
-                  version: "3.1",
-                  vectorString: s.score,
-                  baseScore: 7.5,
-                  baseSeverity: "HIGH",
-                  sourceType: "CNA Secondary",
-                  sourceName: "OSV.dev Community Feed"
-                };
-                resolutionSource = "OSV.dev";
-                break;
-              }
+          if (s.type === "CVSS_V4" && s.score && s.score.startsWith("CVSS:4")) {
+            const parsedOsv40 = parseCvss40Vector(s.score);
+            sourceScores.osv = { ...(sourceScores.osv || {}), v40: parsedOsv40.baseScore };
+            if (!cvss40Data) {
+              cvss40Data = {
+                version: "4.0",
+                vectorString: s.score,
+                baseScore: parsedOsv40.baseScore,
+                baseSeverity: parsedOsv40.baseSeverity,
+                sourceType: "OSV.dev",
+                sourceName: "OSV.dev Advisory Feed"
+              };
             }
           }
         }
       }
+    }
+  } else {
+    const e = osvSettled.reason;
+    attemptedSources.push(`api.osv.dev (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
+  }
+
+  // 4. Extract & merge Affected Products strictly in order:
+  //    NVD (CPE list) -> CNA (CVE.org) -> CISA (ADP) -> OSV (open-source packages)
+  const nvdAffected = nvdItem?.configurations
+    ? extractFromNvdConfigurations(nvdItem.configurations)
+    : [];
+  const cnaAffected = cveOrgJson?.containers?.cna?.affected
+    ? extractFromCve5Affected(cveOrgJson.containers.cna.affected, "CNA")
+    : [];
+  const cisaAdps = (Array.isArray(cveOrgJson?.containers?.adp) ? cveOrgJson.containers.adp : []).filter(
+    (a: any) =>
+      String(a?.providerMetadata?.shortName || "").toUpperCase().includes("CISA") ||
+      String(a?.title || "").toUpperCase().includes("CISA")
+  );
+  const cisaAffected = cisaAdps.flatMap((a: any) =>
+    extractFromCve5Affected(a?.affected || [], "CISA")
+  );
+  const osvAffected = osvJson?.affected
+    ? extractFromOsvAffected(osvJson.affected)
+    : [];
+
+  affectedSourcesStatus.nvd.count = nvdAffected.length;
+  affectedSourcesStatus.cna.count = cnaAffected.length;
+  affectedSourcesStatus.cisa.count = cisaAffected.length;
+  affectedSourcesStatus.osv.count = osvAffected.length;
+
+  const affectedProducts = mergeAffectedProducts(
+    nvdAffected,
+    cnaAffected,
+    cisaAffected,
+    osvAffected
+  );
+
+  // 5. Fallback to local inventory match only if explicitly enabled and CVSS still absent
+  let unreachableError: string | null = null;
+  if (!cvss31Data) {
+    const existing = allowInventoryFallback
+      ? matchedVulnerabilities.find(v => v.cve_id.toUpperCase() === cleanId)
+      : undefined;
+    if (existing && existing.cvss_vector) {
+      resolutionSource = "Mock/Cache";
+      description = existing.summary || description;
+      cvss31Data = {
+        version: "3.1",
+        vectorString: existing.cvss_vector,
+        baseScore: existing.cvss_score || 7.5,
+        baseSeverity: ((existing as any).severity || "HIGH"),
+        sourceType: "CNA Secondary",
+        sourceName: existing.source || "Inventory Cache"
+      };
     } else {
-      const e = osvSettled.reason;
-      attemptedSources.push(`api.osv.dev (${e?.name === "AbortError" ? "timeout" : e?.message || "error"})`);
+      const anyReachable =
+        affectedSourcesStatus.nvd.reachable ||
+        affectedSourcesStatus.cna.reachable ||
+        affectedSourcesStatus.cisa.reachable ||
+        affectedSourcesStatus.osv.reachable;
+      unreachableError = anyReachable
+        ? `No CVSS score/vector published yet for ${cleanId} across reachable feeds (${attemptedSources.join(", ")}).`
+        : `Cannot reach official threat intelligence feeds for ${cleanId}. Probed: ${attemptedSources.join(", ")}. In Docker Desktop, ensure the container can reach HTTPS (port 443) to 'services.nvd.nist.gov', 'cveawg.mitre.org', 'api.osv.dev', or 'raw.githubusercontent.com'.`;
+    }
+  }
+
+  return {
+    success: !unreachableError,
+    error: unreachableError,
+    cve_id: cleanId,
+    title,
+    description,
+    vuln_status: vulnStatus,
+    is_nvd_assessed: nvdAssessed,
+    resolution_source: cvss31Data ? resolutionSource : "Unreachable",
+    attempted_sources: attemptedSources,
+    published_date: publishedDate,
+    cvss_v31: cvss31Data,
+    cvss_v40: cvss40Data,
+    source_scores: sourceScores,
+    affected_products: affectedProducts,
+    affected_sources_status: affectedSourcesStatus
+  };
+}
+
+// Live CVSS Vector, Score & Affected Products Resolver for CVSS Vector Analyser
+// Purely deterministic API calls (NO AI): NVD (CPE list) -> CNA (CVE.org) -> CISA (ADP) -> OSV
+app.get("/api/v1/cvss/resolve", async (req, res) => {
+  const rawId = req.query.cve_id as string;
+  if (!rawId) return res.status(400).json({ detail: "Query parameter cve_id is required" });
+
+  try {
+    const resolved = await resolveSingleCveDeterministic(rawId, { allowInventoryFallback: true });
+    res.json(resolved);
+  } catch (err: any) {
+    res.status(500).json({ error: "Failed to resolve CVSS vectors: " + err.message });
+  }
+});
+
+// Download sample Excel (.xlsx) template for Batch CVE CVSS Analysis
+app.get("/api/v1/cvss/sample-excel", (req, res) => {
+  try {
+    const sampleRows = [
+      {
+        "CVE ID": "CVE-2024-3094",
+        "Vendor": "Tukaani Project",
+        "Product": "XZ Utils",
+        "Version": "5.6.0",
+        "Hostname": "app-prod-01.internal",
+        "Exposure": "Intranet",
+        "Owner Email": "secops@example.com",
+        "Notes": "Critical supply-chain backdoor check"
+      },
+      {
+        "CVE ID": "CVE-2024-3400",
+        "Vendor": "Palo Alto Networks",
+        "Product": "PAN-OS",
+        "Version": "11.1.2",
+        "Hostname": "edge-fw-01.dmz",
+        "Exposure": "Internet",
+        "Owner Email": "netsec@example.com",
+        "Notes": "GlobalProtect Gateway perimeter firewall"
+      },
+      {
+        "CVE ID": "CVE-2024-21626",
+        "Vendor": "OpenContainers",
+        "Product": "runc",
+        "Version": "1.1.11",
+        "Hostname": "k8s-worker-04.internal",
+        "Exposure": "Intranet",
+        "Owner Email": "platform@example.com",
+        "Notes": "Container breakout advisory"
+      }
+    ];
+    const ws = xlsx.utils.json_to_sheet(sampleRows);
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, "CVE_Details");
+    const buffer = xlsx.write(wb, { type: "buffer", bookType: "xlsx" });
+
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", "attachment; filename=cvss_batch_sample_template.xlsx");
+    res.send(buffer);
+  } catch (err: any) {
+    res.status(500).json({ error: "Failed to generate sample Excel template: " + err.message });
+  }
+});
+
+// Parse uploaded Excel (.xlsx / .xls / .csv) with CVE details
+app.post("/api/v1/cvss/parse-excel", (req, res) => {
+  const { fileData, fileName } = req.body || {};
+  if (!fileData || !fileName) {
+    return res.status(400).json({ error: "Missing fileData or fileName." });
+  }
+
+  try {
+    const buffer = Buffer.from(fileData, "base64");
+    const workbook = xlsx.read(buffer, { type: "buffer" });
+    const sheetName = workbook.SheetNames[0];
+    if (!sheetName) {
+      return res.status(400).json({ error: "Uploaded workbook contains no sheets." });
+    }
+    const worksheet = workbook.Sheets[sheetName];
+    const rawRows: any[] = xlsx.utils.sheet_to_json(worksheet, { defval: "" });
+    if (!Array.isArray(rawRows) || rawRows.length === 0) {
+      return res.status(400).json({ error: "Uploaded file contains no data rows." });
     }
 
-    // 4. Extract & merge Affected Products strictly in order:
-    //    NVD (CPE list) -> CNA (CVE.org) -> CISA (ADP) -> OSV (open-source packages)
-    const nvdAffected = nvdItem?.configurations
-      ? extractFromNvdConfigurations(nvdItem.configurations)
-      : [];
-    const cnaAffected = cveOrgJson?.containers?.cna?.affected
-      ? extractFromCve5Affected(cveOrgJson.containers.cna.affected, "CNA")
-      : [];
-    const cisaAdps = (Array.isArray(cveOrgJson?.containers?.adp) ? cveOrgJson.containers.adp : []).filter(
-      (a: any) =>
-        String(a?.providerMetadata?.shortName || "").toUpperCase().includes("CISA") ||
-        String(a?.title || "").toUpperCase().includes("CISA")
-    );
-    const cisaAffected = cisaAdps.flatMap((a: any) =>
-      extractFromCve5Affected(a?.affected || [], "CISA")
-    );
-    const osvAffected = osvJson?.affected
-      ? extractFromOsvAffected(osvJson.affected)
-      : [];
+    const detectedColumns = Object.keys(rawRows[0] || {});
+    const cveRegex = /CVE-\d{4}-\d{4,}/gi;
 
-    affectedSourcesStatus.nvd.count = nvdAffected.length;
-    affectedSourcesStatus.cna.count = cnaAffected.length;
-    affectedSourcesStatus.cisa.count = cisaAffected.length;
-    affectedSourcesStatus.osv.count = osvAffected.length;
+    const findVal = (row: Record<string, any>, aliases: string[]) => {
+      const keys = Object.keys(row);
+      const normAliases = aliases.map(a => a.toLowerCase().replace(/[^a-z0-9]+/g, ""));
+      const matched = keys.find(k => {
+        const nk = k.toLowerCase().replace(/[^a-z0-9]+/g, "");
+        if (normAliases.includes(nk)) return true;
+        return normAliases.some(a => a.length > 3 && (nk.includes(a) || a.includes(nk)));
+      });
+      if (!matched) return "";
+      const val = row[matched];
+      return val === null || val === undefined ? "" : String(val).trim();
+    };
 
-    const affectedProducts = mergeAffectedProducts(
-      nvdAffected,
-      cnaAffected,
-      cisaAffected,
-      osvAffected
-    );
+    const parsedRows: Array<{
+      row_index: number;
+      cve_id: string;
+      vendor: string;
+      product: string;
+      version: string;
+      hostname: string;
+      exposure: "Internet" | "Intranet" | "";
+      owner_email: string;
+      notes: string;
+    }> = [];
+    let skippedRows = 0;
 
-    // 5. Fallback to local inventory match if present
-    let unreachableError: string | null = null;
-    if (!cvss31Data) {
-      const existing = matchedVulnerabilities.find(v => v.cve_id.toUpperCase() === cleanId);
-      if (existing && existing.cvss_vector) {
-        resolutionSource = "Mock/Cache";
-        description = existing.summary || description;
-        cvss31Data = {
-          version: "3.1",
-          vectorString: existing.cvss_vector,
-          baseScore: existing.cvss_score || 7.5,
-          baseSeverity: ((existing as any).severity || "HIGH"),
-          sourceType: "CNA Secondary",
-          sourceName: existing.source || "Inventory Cache"
-        };
-      } else {
-        unreachableError = `Cannot reach official threat intelligence feeds for ${cleanId}. Probed: ${attemptedSources.join(", ")}. In Docker Desktop, ensure the container can reach HTTPS (port 443) to 'services.nvd.nist.gov', 'cveawg.mitre.org', or 'raw.githubusercontent.com' (check Docker Desktop Settings -> Resources -> Proxies/DNS).`;
+    rawRows.forEach((row, idx) => {
+      let rawCveField = findVal(row, ["cveid", "cve", "vulnerabilityid", "vuln", "cvecode", "advisory"]);
+      let matches = rawCveField.match(cveRegex) || [];
+
+      // Fallback: scan all cell values in the row for any CVE-YYYY-NNNN pattern
+      if (matches.length === 0) {
+        const allText = Object.values(row).map(v => String(v ?? "")).join(" ");
+        matches = allText.match(cveRegex) || [];
       }
+
+      if (matches.length === 0) {
+        // Also accept bare YYYY-NNNN if explicitly inside the CVE column
+        const bareMatch = rawCveField.match(/\b(\d{4}-\d{4,})\b/);
+        if (bareMatch) {
+          matches = [`CVE-${bareMatch[1]}`];
+        }
+      }
+
+      if (matches.length === 0) {
+        skippedRows++;
+        return;
+      }
+
+      const rawExp = findVal(row, ["exposure", "facing", "network", "zone", "environment", "scope"]).toLowerCase();
+      let exposure: "Internet" | "Intranet" | "" = "";
+      if (rawExp.includes("internet") || rawExp.includes("public") || rawExp.includes("external") || rawExp.includes("dmz") || rawExp.includes("edge")) {
+        exposure = "Internet";
+      } else if (rawExp.includes("intranet") || rawExp.includes("internal") || rawExp.includes("private") || rawExp.includes("corp")) {
+        exposure = "Intranet";
+      }
+
+      const vendor = findVal(row, ["vendor", "publisher", "supplier", "manufacturer"]);
+      const product = findVal(row, ["product", "software", "softwarename", "application", "appname", "package", "component", "asset"]);
+      const version = findVal(row, ["version", "installedversion", "pkgversion", "release"]);
+      const hostname = findVal(row, ["hostname", "host", "server", "ip", "ipaddress", "ciname", "system"]);
+      const owner_email = findVal(row, ["owneremail", "picemail", "email", "recipient", "owner", "contact", "assignedto"]);
+      const notes = findVal(row, ["notes", "remarks", "comment", "comments", "description"]);
+
+      // Deduplicate CVE IDs within the same row if multiple appear
+      const uniqueRowCves = Array.from(new Set(matches.map(m => m.toUpperCase())));
+      uniqueRowCves.forEach((cveId) => {
+        parsedRows.push({
+          row_index: idx + 1,
+          cve_id: cveId,
+          vendor,
+          product,
+          version,
+          hostname,
+          exposure,
+          owner_email,
+          notes
+        });
+      });
+    });
+
+    if (parsedRows.length === 0) {
+      return res.status(400).json({
+        error: "No valid CVE IDs (e.g. CVE-2024-3094) were detected in the uploaded file."
+      });
     }
 
     res.json({
-      success: !unreachableError,
-      error: unreachableError,
-      cve_id: cleanId,
-      title,
-      description,
-      vuln_status: vulnStatus,
-      is_nvd_assessed: nvdAssessed,
-      resolution_source: cvss31Data ? resolutionSource : "Unreachable",
-      attempted_sources: attemptedSources,
-      published_date: publishedDate,
-      cvss_v31: cvss31Data,
-      cvss_v40: cvss40Data,
-      affected_products: affectedProducts,
-      affected_sources_status: affectedSourcesStatus
+      success: true,
+      file_name: fileName,
+      sheet_name: sheetName,
+      total_raw_rows: rawRows.length,
+      parsed_count: parsedRows.length,
+      skipped_rows: skippedRows,
+      detected_columns: detectedColumns,
+      rows: parsedRows
     });
   } catch (err: any) {
-    res.status(500).json({ error: "Failed to resolve CVSS vectors: " + err.message });
+    res.status(400).json({ error: "Failed to parse uploaded Excel/CSV file: " + err.message });
+  }
+});
+
+// Deterministic Batch CVE CVSS Analyse Endpoint (NVD, CVE.org CNA, CISA ADP, OSV — Zero AI)
+app.post("/api/v1/cvss/batch-analyse", async (req, res) => {
+  const { rows, default_exposure = "Intranet" } = req.body || {};
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ error: "At least one CVE row is required to analyse." });
+  }
+
+  try {
+    const normalizedExposure: "Internet" | "Intranet" =
+      default_exposure === "Internet" ? "Internet" : "Intranet";
+
+    // Deduplicate unique CVE IDs across rows to avoid redundant external API calls
+    const uniqueCves: string[] = Array.from(
+      new Set(
+        rows
+          .map((r: any) => String(r?.cve_id || "").trim().toUpperCase())
+          .filter(Boolean)
+          .map(id => (/^\d{4}-\d+$/.test(id) ? `CVE-${id}` : id))
+      )
+    );
+
+    // Bounded concurrency worker pool (3 at a time) so NVD/CVE.org/OSV aren't overwhelmed
+    const resolvedMap = new Map<string, Awaited<ReturnType<typeof resolveSingleCveDeterministic>>>();
+    const concurrency = 3;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < uniqueCves.length) {
+        const idx = cursor++;
+        const cveId = uniqueCves[idx];
+        try {
+          const resolved = await resolveSingleCveDeterministic(cveId, { allowInventoryFallback: false });
+          resolvedMap.set(cveId, resolved);
+        } catch (err: any) {
+          resolvedMap.set(cveId, {
+            success: false,
+            error: err?.message || "Unexpected resolver failure",
+            cve_id: cveId,
+            title: "",
+            description: "",
+            vuln_status: "Error",
+            is_nvd_assessed: false,
+            resolution_source: "Unreachable",
+            attempted_sources: [],
+            published_date: "",
+            cvss_v31: null,
+            cvss_v40: null,
+            source_scores: {},
+            affected_products: [],
+            affected_sources_status: {
+              nvd: { checked: true, reachable: false, count: 0 },
+              cna: { checked: true, reachable: false, count: 0 },
+              cisa: { checked: true, reachable: false, count: 0 },
+              osv: { checked: true, reachable: false, count: 0 }
+            }
+          });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, uniqueCves.length) }, () => worker()));
+
+    const results = rows.map((row: any, i: number) => {
+      let cleanCve = String(row?.cve_id || "").trim().toUpperCase();
+      if (/^\d{4}-\d+$/.test(cleanCve)) cleanCve = `CVE-${cleanCve}`;
+      const resolved = resolvedMap.get(cleanCve);
+      const rowExposure: "Internet" | "Intranet" =
+        row?.exposure === "Internet" || row?.exposure === "Intranet"
+          ? row.exposure
+          : normalizedExposure;
+
+      let cvss31Result: Cvss31Metrics | null = null;
+      let cvss40Result: Cvss40Metrics | null = null;
+
+      if (resolved?.cvss_v31?.vectorString) {
+        const parsed31 = parseCvss31Vector(resolved.cvss_v31.vectorString);
+        const full31: Cvss31Metrics = {
+          ...parsed31,
+          baseScore: typeof resolved.cvss_v31.baseScore === "number" ? resolved.cvss_v31.baseScore : parsed31.baseScore,
+          baseSeverity: resolved.cvss_v31.baseSeverity || parsed31.baseSeverity,
+          sourceType: resolved.cvss_v31.sourceType || "CNA Secondary",
+          sourceName: resolved.cvss_v31.sourceName
+        };
+        cvss31Result = rescoreCvss31ForExposure(full31, rowExposure);
+
+        if (resolved.cvss_v40?.vectorString) {
+          const parsed40 = parseCvss40Vector(resolved.cvss_v40.vectorString);
+          const full40: Cvss40Metrics = {
+            ...parsed40,
+            baseScore: typeof resolved.cvss_v40.baseScore === "number" ? resolved.cvss_v40.baseScore : parsed40.baseScore,
+            baseSeverity: resolved.cvss_v40.baseSeverity || parsed40.baseSeverity,
+            sourceType: resolved.cvss_v40.sourceType || "CNA Secondary",
+            sourceName: resolved.cvss_v40.sourceName
+          };
+          cvss40Result = rescoreCvss40ForExposure(full40, rowExposure);
+        } else {
+          const synth40 = synthesizeCvss40From31(full31);
+          cvss40Result = rescoreCvss40ForExposure(synth40, rowExposure);
+        }
+      } else if (resolved?.cvss_v40?.vectorString) {
+        const parsed40 = parseCvss40Vector(resolved.cvss_v40.vectorString);
+        const full40: Cvss40Metrics = {
+          ...parsed40,
+          baseScore: typeof resolved.cvss_v40.baseScore === "number" ? resolved.cvss_v40.baseScore : parsed40.baseScore,
+          baseSeverity: resolved.cvss_v40.baseSeverity || parsed40.baseSeverity,
+          sourceType: resolved.cvss_v40.sourceType || "CNA Secondary",
+          sourceName: resolved.cvss_v40.sourceName
+        };
+        cvss40Result = rescoreCvss40ForExposure(full40, rowExposure);
+      }
+
+      const affectedSummary = (resolved?.affected_products || [])
+        .slice(0, 6)
+        .map(p => {
+          const fixedList = Array.from(
+            new Set(p.ranges.map(r => r.fixed_in).filter(Boolean))
+          );
+          const fixStr = fixedList.length > 0 ? `Fixed: ${fixedList.join(", ")}` : "Fix: Unspecified";
+          return `${p.vendor} ${p.product} (${fixStr} | ${p.listed_by})`;
+        })
+        .join("; ");
+
+      return {
+        row_index: row?.row_index || i + 1,
+        cve_id: cleanCve,
+        vendor: String(row?.vendor || ""),
+        product: String(row?.product || ""),
+        version: String(row?.version || ""),
+        hostname: String(row?.hostname || ""),
+        exposure: rowExposure,
+        owner_email: String(row?.owner_email || ""),
+        notes: String(row?.notes || ""),
+        success: Boolean(resolved?.success),
+        error: resolved?.error || null,
+        title: resolved?.title || "",
+        description: resolved?.description || "",
+        vuln_status: resolved?.vuln_status || "Unknown",
+        is_nvd_assessed: Boolean(resolved?.is_nvd_assessed),
+        resolution_source: resolved?.resolution_source || "Unreachable",
+        source_scores: resolved?.source_scores || {},
+        affected_sources_status: resolved?.affected_sources_status || null,
+        affected_products: resolved?.affected_products || [],
+        affected_summary: affectedSummary,
+        cvss31: cvss31Result,
+        cvss40: cvss40Result
+      };
+    });
+
+    const summary = {
+      total_rows: results.length,
+      unique_cves: uniqueCves.length,
+      analysed_count: results.filter(r => r.success).length,
+      unreachable_count: results.filter(r => !r.success).length,
+      critical_count: results.filter(r => (r.cvss31?.adjustedSeverity || r.cvss40?.adjustedSeverity) === "CRITICAL").length,
+      high_count: results.filter(r => (r.cvss31?.adjustedSeverity || r.cvss40?.adjustedSeverity) === "HIGH").length,
+      medium_count: results.filter(r => (r.cvss31?.adjustedSeverity || r.cvss40?.adjustedSeverity) === "MEDIUM").length,
+      low_count: results.filter(r => (r.cvss31?.adjustedSeverity || r.cvss40?.adjustedSeverity) === "LOW").length,
+      exposure_reduced_count: results.filter(r =>
+        r.cvss31 && typeof r.cvss31.adjustedScore === "number" && r.cvss31.adjustedScore < r.cvss31.baseScore
+      ).length,
+      generated_at: new Date().toISOString()
+    };
+
+    res.json({
+      success: true,
+      summary,
+      results
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: "Batch CVSS analysis failed: " + err.message });
+  }
+});
+
+// Trigger SMTP Email Report after Batch CVE CVSS Analysis (optionally attaching CSV)
+app.post("/api/v1/cvss/batch-email", async (req, res) => {
+  const {
+    recipients,
+    subject,
+    results = [],
+    summary = {},
+    attach_csv = true,
+    csv_content = ""
+  } = req.body || {};
+
+  try {
+    const config = JSON.parse(fs.readFileSync(SMTP_SETTINGS_PATH, "utf-8"));
+    const rawList: string[] = Array.isArray(recipients)
+      ? recipients
+      : String(recipients || config.default_recipient || "")
+          .split(/[,;\s]+/)
+          .map(s => s.trim())
+          .filter(Boolean);
+
+    const isEmail = (str: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str);
+    const validRecipients = Array.from(new Set(rawList.filter(isEmail)));
+    if (validRecipients.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Please enter at least one valid recipient email address."
+      });
+    }
+
+    const toHeader = validRecipients.join(", ");
+    const dateStamp = new Date().toISOString().split("T")[0];
+    const mailSubject =
+      (subject && String(subject).trim()) ||
+      `[SEC_ADVISOR] Batch CVSS Analysis Report (${results.length} CVEs) - ${dateStamp}`;
+
+    const escapeHtml = (val: any) =>
+      String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const rowsHtml = results
+      .slice(0, 100)
+      .map((r: any) => {
+        const v31Base = r.cvss31 ? r.cvss31.baseScore.toFixed(1) : "N/A";
+        const v31Adj = r.cvss31 ? `${(r.cvss31.adjustedScore ?? r.cvss31.baseScore).toFixed(1)} (${r.cvss31.adjustedSeverity || r.cvss31.baseSeverity})` : "N/A";
+        const v40Base = r.cvss40 ? r.cvss40.baseScore.toFixed(1) : "N/A";
+        const v40Adj = r.cvss40 ? `${(r.cvss40.adjustedScore ?? r.cvss40.baseScore).toFixed(1)} (${r.cvss40.adjustedSeverity || r.cvss40.baseSeverity})` : "N/A";
+        const assetLabel = [r.vendor, r.product, r.version].filter(Boolean).join(" ") || r.hostname || "—";
+        const fixSummary = r.affected_summary || (r.error ? r.error : "—");
+        return `
+          <tr>
+            <td style="padding:8px;border:1px solid #e2e8f0;font-family:monospace;font-weight:bold;">${escapeHtml(r.cve_id)}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${escapeHtml(assetLabel)}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${escapeHtml(r.exposure || "Intranet")}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${escapeHtml(r.resolution_source)}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${escapeHtml(v31Base)} &rarr; <strong>${escapeHtml(v31Adj)}</strong></td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${escapeHtml(v40Base)} &rarr; <strong>${escapeHtml(v40Adj)}</strong></td>
+            <td style="padding:8px;border:1px solid #e2e8f0;font-size:11px;">${escapeHtml(fixSummary)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const bodyHtml = `
+      <div style="font-family:sans-serif;max-width:960px;padding:20px;border:1px solid #e2e8f0;border-radius:10px;background:#ffffff;color:#0f172a;">
+        <h2 style="color:#4f46e5;margin-top:0;border-bottom:2px solid #e2e8f0;padding-bottom:8px;">
+          Batch CVE CVSS Vector Analysis Report
+        </h2>
+        <p style="font-size:13px;color:#475569;">
+          Deterministic lookup across <strong>NVD</strong>, <strong>CVE.org (CNA)</strong>, <strong>CISA ADP</strong>, and <strong>OSV.dev</strong> (Zero AI).
+        </p>
+        <div style="margin:14px 0;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;">
+          <strong>Total Rows:</strong> ${summary.total_rows ?? results.length} &nbsp;|&nbsp;
+          <strong>Resolved:</strong> ${summary.analysed_count ?? results.filter((r: any) => r.success).length} &nbsp;|&nbsp;
+          <strong>Critical:</strong> ${summary.critical_count ?? 0} &nbsp;|&nbsp;
+          <strong>High:</strong> ${summary.high_count ?? 0} &nbsp;|&nbsp;
+          <strong>Exposure Score Reduced:</strong> ${summary.exposure_reduced_count ?? 0}
+        </div>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:12px;">
+          <thead>
+            <tr style="background:#f1f5f9;text-align:left;">
+              <th style="padding:8px;border:1px solid #e2e8f0;">CVE ID</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">Uploaded Asset</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">Exposure</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">Feed Source</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">CVSS 3.1 (Base &rarr; Rescored)</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">CVSS 4.0 (Base &rarr; Rescored)</th>
+              <th style="padding:8px;border:1px solid #e2e8f0;">Affected Products &amp; Fixed In</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+        <p style="font-size:11px;color:#64748b;margin-top:16px;">
+          ${attach_csv && csv_content ? "Full CSV report is attached to this email." : ""} Generated at ${new Date().toISOString()}.
+        </p>
+      </div>
+    `;
+
+    const bodyText = results
+      .map((r: any) => {
+        const v31 = r.cvss31 ? `${r.cvss31.baseScore.toFixed(1)} -> ${(r.cvss31.adjustedScore ?? r.cvss31.baseScore).toFixed(1)}` : "N/A";
+        const v40 = r.cvss40 ? `${r.cvss40.baseScore.toFixed(1)} -> ${(r.cvss40.adjustedScore ?? r.cvss40.baseScore).toFixed(1)}` : "N/A";
+        return `${r.cve_id} | Source: ${r.resolution_source} | CVSS 3.1: ${v31} | CVSS 4.0: ${v40} | ${r.affected_summary || r.error || ""}`;
+      })
+      .join("\n");
+
+    const hasSmtp = !!(config.smtp_host && config.smtp_port);
+    if (!hasSmtp) {
+      logEmailSent("Batch CVSS Analysis", `${results.length} CVEs`, "Batch Analyst", 0, toHeader, "SMTP Not Configured");
+      return res.status(400).json({
+        success: false,
+        smtp_configured: false,
+        error: "SMTP Host and Port are not configured yet. Configure them in Administration -> SMTP Config, or use 'Open Email Draft (mailto)'."
+      });
+    }
+
+    const transporter = nodemailer.createTransport({
+      host: config.smtp_host,
+      port: Number(config.smtp_port),
+      secure: Number(config.smtp_port) === 465,
+      auth: config.smtp_user ? {
+        user: config.smtp_user,
+        pass: config.smtp_pass
+      } : undefined,
+      tls: { rejectUnauthorized: false }
+    });
+
+    const attachments = attach_csv && csv_content
+      ? [{
+          filename: `cvss_batch_analysis_${dateStamp}.csv`,
+          content: csv_content,
+          contentType: "text/csv; charset=utf-8"
+        }]
+      : [];
+
+    const info = await transporter.sendMail({
+      from: config.sender_email || "secadvisor@example.com",
+      to: toHeader,
+      subject: mailSubject,
+      text: bodyText,
+      html: bodyHtml,
+      attachments
+    });
+
+    logEmailSent("Batch CVSS Analysis", `${results.length} CVEs`, "Batch Analyst", 0, toHeader, "Email Sent Successfully");
+    res.json({
+      success: true,
+      smtp_configured: true,
+      messageId: info.messageId,
+      recipients: validRecipients
+    });
+  } catch (err: any) {
+    logEmailSent("Batch CVSS Analysis", `${results.length} CVEs`, "Batch Analyst", 0, String(recipients || ""), "SMTP Delivery Failed", err.message);
+    res.status(500).json({
+      success: false,
+      smtp_configured: true,
+      error: "Failed to send batch analysis email: " + err.message
+    });
   }
 });
 

@@ -22,7 +22,7 @@ export interface Cvss31Metrics {
   adjustedSeverity?: "NONE" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   adjustedVectorString?: string;
   exposure?: "Internet" | "Intranet";
-  sourceType: "NVD Primary" | "CNA Secondary" | "CVE.org (Primary CNA)" | "Synthesized";
+  sourceType: "NVD Primary" | "CNA Secondary" | "CVE.org (Primary CNA)" | "CISA ADP" | "OSV.dev" | "Synthesized";
   sourceName?: string;
 }
 
@@ -48,7 +48,7 @@ export interface Cvss40Metrics {
   adjustedSeverity?: "NONE" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
   adjustedVectorString?: string;
   exposure?: "Internet" | "Intranet";
-  sourceType: "NVD Primary" | "CNA Secondary" | "CVE.org (Primary CNA)" | "Synthesized";
+  sourceType: "NVD Primary" | "CNA Secondary" | "CVE.org (Primary CNA)" | "CISA ADP" | "OSV.dev" | "Synthesized";
   sourceName?: string;
 }
 

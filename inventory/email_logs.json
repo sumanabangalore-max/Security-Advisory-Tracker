@@ -1,0 +1,312 @@
+[
+  {
+    "timestamp": "2026-11-18T04:24:59.374Z",
+    "software": "Batch CVSS Analysis",
+    "version": "3 CVEs",
+    "owner": "Batch Analyst",
+    "threshold": 0,
+    "recipient": "secops@example.com",
+    "status": "SMTP Not Configured",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.907Z",
+    "software": "Microsoft SQL Server 2019",
+    "version": "15.0.4460.4",
+    "owner": "Database Operations",
+    "threshold": -628,
+    "recipient": "database.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.907Z",
+    "software": "Flux",
+    "version": "2.3.0",
+    "owner": "Infrastructure Team",
+    "threshold": -538,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.907Z",
+    "software": "Flux",
+    "version": "2.3.0",
+    "owner": "Infrastructure Team",
+    "threshold": -538,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.906Z",
+    "software": "Flux",
+    "version": "2.2.0",
+    "owner": "Infrastructure Team",
+    "threshold": -636,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.906Z",
+    "software": "Flux",
+    "version": "2.2.0",
+    "owner": "Infrastructure Team",
+    "threshold": -636,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.906Z",
+    "software": "Istio",
+    "version": "1.23.0",
+    "owner": "Infrastructure Team",
+    "threshold": -581,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.905Z",
+    "software": "Istio",
+    "version": "1.23.0",
+    "owner": "Infrastructure Team",
+    "threshold": -581,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.905Z",
+    "software": "Istio",
+    "version": "1.22.0",
+    "owner": "Infrastructure Team",
+    "threshold": -700,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.905Z",
+    "software": "Istio",
+    "version": "1.22.0",
+    "owner": "Infrastructure Team",
+    "threshold": -700,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.904Z",
+    "software": "Chrome",
+    "version": "131.0.6778.85",
+    "owner": "Infrastructure Team",
+    "threshold": -85,
+    "recipient": "infra.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.904Z",
+    "software": "Chrome",
+    "version": "131.0.6778.85",
+    "owner": "Infrastructure Team",
+    "threshold": -85,
+    "recipient": "infra.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.904Z",
+    "software": "Chrome",
+    "version": "130.0.6723.58",
+    "owner": "Self",
+    "threshold": -85,
+    "recipient": "suman.ailearn@gmail.com",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.904Z",
+    "software": "Chrome",
+    "version": "130.0.6723.58",
+    "owner": "Self",
+    "threshold": -85,
+    "recipient": "suman.ailearn@gmail.com",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.903Z",
+    "software": "Angular.js",
+    "version": "1.8.2",
+    "owner": "Frontend Ecosystem Team",
+    "threshold": -1782,
+    "recipient": "frontend.ecosystem@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:18:36.903Z",
+    "software": "Angular.js",
+    "version": "1.8.2",
+    "owner": "Frontend Ecosystem Team",
+    "threshold": -1783,
+    "recipient": "frontend.ecosystem@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.950Z",
+    "software": "Microsoft SQL Server 2019",
+    "version": "15.0.4460.4",
+    "owner": "Database Operations",
+    "threshold": -628,
+    "recipient": "database.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.950Z",
+    "software": "Flux",
+    "version": "2.3.0",
+    "owner": "Infrastructure Team",
+    "threshold": -538,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.949Z",
+    "software": "Flux",
+    "version": "2.3.0",
+    "owner": "Infrastructure Team",
+    "threshold": -538,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.949Z",
+    "software": "Flux",
+    "version": "2.2.0",
+    "owner": "Infrastructure Team",
+    "threshold": -636,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.949Z",
+    "software": "Flux",
+    "version": "2.2.0",
+    "owner": "Infrastructure Team",
+    "threshold": -636,
+    "recipient": "gitops.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.948Z",
+    "software": "Istio",
+    "version": "1.23.0",
+    "owner": "Infrastructure Team",
+    "threshold": -581,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.948Z",
+    "software": "Istio",
+    "version": "1.23.0",
+    "owner": "Infrastructure Team",
+    "threshold": -581,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.948Z",
+    "software": "Istio",
+    "version": "1.22.0",
+    "owner": "Infrastructure Team",
+    "threshold": -700,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.948Z",
+    "software": "Istio",
+    "version": "1.22.0",
+    "owner": "Infrastructure Team",
+    "threshold": -700,
+    "recipient": "mesh.admin@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.948Z",
+    "software": "Chrome",
+    "version": "131.0.6778.85",
+    "owner": "Infrastructure Team",
+    "threshold": -85,
+    "recipient": "infra.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.947Z",
+    "software": "Chrome",
+    "version": "131.0.6778.85",
+    "owner": "Infrastructure Team",
+    "threshold": -85,
+    "recipient": "infra.pic@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.947Z",
+    "software": "Chrome",
+    "version": "130.0.6723.58",
+    "owner": "Self",
+    "threshold": -85,
+    "recipient": "suman.ailearn@gmail.com",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.947Z",
+    "software": "Chrome",
+    "version": "130.0.6723.58",
+    "owner": "Self",
+    "threshold": -85,
+    "recipient": "suman.ailearn@gmail.com",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.947Z",
+    "software": "Angular.js",
+    "version": "1.8.2",
+    "owner": "Frontend Ecosystem Team",
+    "threshold": -1782,
+    "recipient": "frontend.ecosystem@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  },
+  {
+    "timestamp": "2026-11-18T04:12:06.947Z",
+    "software": "Angular.js",
+    "version": "1.8.2",
+    "owner": "Frontend Ecosystem Team",
+    "threshold": -1783,
+    "recipient": "frontend.ecosystem@corp.internal",
+    "status": "Email Simulated (No SMTP configured)",
+    "error": null
+  }
+]
